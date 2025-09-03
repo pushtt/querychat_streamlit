@@ -19,3 +19,12 @@ After installed uv, using the following script to install dependencies
 ```
 uv pip install -r pyproject.toml
 ```
+
+# Usage:
+
+
+To run the streamlit webapp
+
+```
+streamlit run src/main.py
+```
