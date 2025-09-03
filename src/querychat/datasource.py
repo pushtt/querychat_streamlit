@@ -2,41 +2,18 @@ from typing import ClassVar, Literal, Protocol, Union
 import duckdb
 import narwhals as nw
 import polars as pl
-from sqlalchemy import Connection, Engine, inspect, text
-from sqlalchemy.sql import sqltypes
 
-class DataSource(Protocol):
-    db_engine: ClassVar[str]
-
-    def get_schema(self, *, categorical_threshold: int = 30) -> str:
-        """
-        Return the schema of a table in string format.
-        This string is consumed by the Agent to understand the table and its data description
-        """
-        ...
-
-    def execute_query(self, query) -> pl.DataFrame:
-        """
-        Run a SQL query based on the relevant data engine.
-        """
-        ...
-
-    def get_data(self) -> pl.DataFrame:
-        """
-        Return a unfiltered dataframe.
-        In sql, it is simply SELECT * FROM tables
-        """
-        ...
-
-
-class DataFrameSource:
+class DataSource:
     db_engine: ClassVar[str] = "DuckDB"
 
-    def __init__(self, df: pl.DataFrame, table_name: str, database: Union[Literal[":memory:", ":default"], str]=":memory:"):
+    def __init__(self,
+                 df: pl.DataFrame,
+                 table_name: str,
+                 database: Literal[":memory:", ":default:"] = ":memory:") -> None:
+
         self._conn = duckdb.connect(database)
-        self._table_name = table_name
-        self._database = database
         self._df = df
+        self._table_name = table_name
         self._conn.register(table_name, df)
 
     def get_schema(self, *, categorical_threshold: int = 30) -> str:
@@ -88,187 +65,8 @@ class DataFrameSource:
 
 
     def execute_query(self, query: str) -> pl.DataFrame:
-        return self._conn.sql(query).pl()
-
+        return self._conn.execute(query).pl()
 
     def get_data(self) -> pl.DataFrame:
         return self._df.clone()
 
-
-class SQLAlchemySource:
-    db_engine: ClassVar[str] = "SQLAlchemy"
-
-    def __init__(self, engine: Engine, table_name: str):
-        self._engine = engine
-        self._table_name = table_name
-
-        # Validate table exists
-        inspector = inspect(self._engine)
-        if not inspector.has_table(table_name):
-            raise ValueError(f"Table '{table_name}' not found in database")
-
-    def get_schema(self, *, categorical_threshold: int = 30) -> str:  # noqa: PLR0912
-        """
-        Generate schema information from database table.
-
-        Returns:
-            String describing the schema
-
-        """
-        inspector = inspect(self._engine)
-        columns = inspector.get_columns(self._table_name)
-
-        schema = [f"Table: {self._table_name}", "Columns:"]
-
-        # Build a single query to get all column statistics
-        select_parts = []
-        numeric_columns = []
-        text_columns = []
-
-        for col in columns:
-            col_name = col["name"]
-
-            # Check if column is numeric
-            if isinstance(
-                col["type"],
-                (
-                    sqltypes.Integer,
-                    sqltypes.Numeric,
-                    sqltypes.Float,
-                    sqltypes.Date,
-                    sqltypes.Time,
-                    sqltypes.DateTime,
-                    sqltypes.BigInteger,
-                    sqltypes.SmallInteger,
-                ),
-            ):
-                numeric_columns.append(col_name)
-                select_parts.extend(
-                    [
-                        f"MIN({col_name}) as {col_name}__min",
-                        f"MAX({col_name}) as {col_name}__max",
-                    ],
-                )
-
-            # Check if column is text/string
-            elif isinstance(
-                col["type"],
-                (sqltypes.String, sqltypes.Text, sqltypes.Enum),
-            ):
-                text_columns.append(col_name)
-                select_parts.append(
-                    f"COUNT(DISTINCT {col_name}) as {col_name}__distinct_count",
-                )
-
-        # Execute single query to get all statistics
-        column_stats = {}
-        if select_parts:
-            try:
-                stats_query = text(
-                    f"SELECT {', '.join(select_parts)} FROM {self._table_name}",
-                )
-                with self._get_connection() as conn:
-                    result = conn.execute(stats_query).fetchone()
-                    if result:
-                        # Convert result to dict for easier access
-                        column_stats = dict(zip(result._fields, result))
-            except Exception:  # noqa: S110
-                pass  # Fall back to no statistics if query fails
-
-        # Get categorical values for text columns that are below threshold
-        categorical_values = {}
-        text_cols_to_query = []
-        for col_name in text_columns:
-            distinct_count_key = f"{col_name}__distinct_count"
-            if (
-                distinct_count_key in column_stats
-                and column_stats[distinct_count_key]
-                and column_stats[distinct_count_key] <= categorical_threshold
-            ):
-                text_cols_to_query.append(col_name)
-
-        # Get categorical values in a single query if needed
-        if text_cols_to_query:
-            try:
-                # Build UNION query for all categorical columns
-                union_parts = [
-                    f"SELECT '{col_name}' as column_name, {col_name} as value "
-                    f"FROM {self._table_name} WHERE {col_name} IS NOT NULL "
-                    f"GROUP BY {col_name}"
-                    for col_name in text_cols_to_query
-                ]
-
-                if union_parts:
-                    categorical_query = text(" UNION ALL ".join(union_parts))
-                    with self._get_connection() as conn:
-                        results = conn.execute(categorical_query).fetchall()
-                        for row in results:
-                            col_name, value = row
-                            if col_name not in categorical_values:
-                                categorical_values[col_name] = []
-                            categorical_values[col_name].append(str(value))
-            except Exception:  # noqa: S110
-                pass  # Skip categorical values if query fails
-
-        # Build schema description using collected statistics
-        for col in columns:
-            col_name = col["name"]
-            sql_type = self._get_sql_type_name(col["type"])
-            column_info = [f"- {col_name} ({sql_type})"]
-
-            # Add range info for numeric columns
-            if col_name in numeric_columns:
-                min_key = f"{col_name}__min"
-                max_key = f"{col_name}__max"
-                if (
-                    min_key in column_stats
-                    and max_key in column_stats
-                    and column_stats[min_key] is not None
-                    and column_stats[max_key] is not None
-                ):
-                    column_info.append(
-                        f"  Range: {column_stats[min_key]} to {column_stats[max_key]}",
-                    )
-
-            # Add categorical values for text columns
-            elif col_name in categorical_values:
-                values = categorical_values[col_name]
-                # Remove duplicates and sort
-                unique_values = sorted(set(values))
-                values_str = ", ".join([f"'{v}'" for v in unique_values])
-                column_info.append(f"  Categorical values: {values_str}")
-
-            schema.extend(column_info)
-
-        return "\n".join(schema)
-
-    def execute_query(self, query: str) -> pl.DataFrame:
-        with self._get_connection() as conn:
-            return pl.read_database(query=text(query), connection=conn)
-
-    def get_data(self) -> pl.DataFrame:
-        return self.execute_query(f"SELECT * FROM {self._table_name}")
-
-    def _get_sql_type_name(self, type_: sqltypes.TypeEngine) -> str:  # noqa: PLR0911
-        if isinstance(type_, sqltypes.Integer):
-            return "BIGINT"
-        elif isinstance(type_, sqltypes.Float):
-            return "DOUBLE"
-        elif isinstance(type_, sqltypes.Numeric):
-            return "NUMERIC"
-        elif isinstance(type_, sqltypes.Boolean):
-            return "BOOLEAN"
-        elif isinstance(type_, sqltypes.DateTime):
-            return "TIMESTAMP"
-        elif isinstance(type_, sqltypes.Date):
-            return "DATE"
-        elif isinstance(type_, sqltypes.Time):
-            return "TIME"
-        elif isinstance(type_, (sqltypes.String, sqltypes.Text)):
-            return "VARCHAR"
-        else:
-            return type_.__class__.__name__.upper()
-
-    def _get_connection(self) -> Connection:
-        """Get a connection to use for queries."""
-        return self._engine.connect()
